@@ -1,0 +1,413 @@
+---
+title: "Understanding runInfo messages"
+date: "`r Sys.Date()`"
+output:
+  rmarkdown::html_vignette:
+    self_contained: no
+vignette: >
+  %\VignetteIndexEntry{Understanding runInfo messages}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, echo=FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  message = FALSE,
+  warning = FALSE,
+  eval = FALSE,
+  out.width = "100%"
+)
+```
+
+Every nlmixr2 fit carries a character vector, `fit$runInfo`, which lists notes
+and warnings raised while the model was estimated. When you print a fit, they
+appear under the heading *Information about run found (`$runInfo`)*.
+
+This article is a reference for those messages. It explains what each one means
+and whether you can still trust the fit. Where one exists, it also gives the
+closest equivalent message from **NONMEM** or **Monolix**.
+
+# How `$runInfo` is filled
+
+```{r}
+fit <- nlmixr2(one.cmt, theo_sd, est = "focei")
+fit$runInfo   # character vector; also printed with the fit
+```
+
+- **Every `warning()` raised during estimation is collected.** nlmixr2 runs the
+  estimation inside a warning collector. Every warning raised during the run is
+  stored, with duplicates removed. This includes warnings from nlmixr2est,
+  rxode2 (data translation and ODE solving), and the underlying optimizer
+  packages such as `nlme`, `minqa`, `stats::nlminb` and `lbfgsb3c`. Collected
+  warnings are not repeated on the console.
+- **The order follows the steps of the run:**
+  1. model/data pre-processing checks;
+  2. the estimation method itself, including its covariance step and table step;
+  3. post-fit checks, such as shrinkage, bounds, correlation and condition
+     number.
+
+  Within each stage, the most recent warning is listed first.
+- **Messages are not warnings.** Progress messages and `cli` notes printed
+  during the fit are *not* stored.
+- **Turning collection off.** `options(nlmixr2.collectWarnings = FALSE)` stops
+  the collection, so warnings are raised normally and `$runInfo` stays empty.
+- **`$message` is different from `$runInfo`.** `fit$message` holds the
+  optimizer's own termination message. For `est = "nonmem"` and
+  `est = "monolix"`, the engine's status text goes into `$message` rather than
+  `$runInfo`. This article marks those messages as **`$message`**.
+- **Some paths have no `$runInfo` at all:**
+  - Simulation-only methods: `est = "rxSolve"`, `"simulate"`, `"simulation"`,
+    `"predict"`. These solve the model rather than estimate it, so no
+    `$runInfo` is created and any warnings are printed normally.
+  - `est = "pknca"`, which returns a PKNCA object rather than a fit.
+  - Fits imported with `as.nlmixr2()` from nonmem2rx or monolix2rx.
+  - Warnings from building a control object (for example
+    `foceiControl(...)`) before the call to `nlmixr2()`. These go to the
+    console.
+
+## Convergence legend
+
+Each message below is tagged with what it says about convergence:
+
+| Tag | Meaning |
+|---|---|
+| ✅ **Converged** | Informational. The fit converged and nothing needs fixing. |
+| ⚠️ **Converged, check** | The estimates are at an optimum, but a diagnostic flags something to look at, such as an identifiability, shrinkage or bound problem. The fit is usable after review. |
+| 🟡 **Converged, SEs unreliable** | The point estimates are fine, but the covariance step failed or had to be repaired. Treat standard errors, RSEs and CIs with caution, or don't use them. |
+| ❌ **Not converged** | The optimizer did not reach a verified minimum, or the result is numerically unreliable. Do not use it for inference without fixing the cause. |
+| 🛠 **Setup** | A note about the data or model. It does not by itself say anything about convergence, but it may explain later problems. |
+
+In the tables, `<...>` marks text that is filled in at run time. The last column
+gives the closest **NONMEM (NM)** and **Monolix (MLX)** analogue. These are
+analogies: the algorithms differ, so they are not exact equivalents.
+
+# All methods: data and model pre-processing
+
+These come from checks that run before any estimation method starts.
+
+| Message (template) | Meaning / trigger | Converged? | What to do | NONMEM / Monolix analogue |
+|---|---|---|---|---|
+| `<n> DV <= 0 on <transform> endpoint '<cond>'` | Some uncensored observations are ≤ 0 on an endpoint whose transform needs positive DV (log, Box-Cox, etc.). | 🛠 Setup | Check the data, or censor/drop the zero or negative values. | NM: no check; `LOG(DV)` gives an error or a PRDERR. MLX: data-format error for log-normal error models. |
+| `censoring ignored for '<dist>' endpoint(s)` | The data has censoring columns, but the endpoint uses a non-normal likelihood that does not support censoring. | 🛠 Setup | Use a normal-type error model, or remove the CENS/LIMIT values. | NM: you code M3/M4 by hand. MLX: censoring is supported only for continuous outputs. |
+| <code>'&lt;cond&gt;' add sd '&lt;name&gt;'=&lt;sd&gt; &lt; 1% median &#124;DV&#124; &lt;med&gt;; try ~&lt;x&gt;</code> | The initial additive residual SD is tiny compared with the data scale. | 🛠 Setup | Use the suggested starting value. | none |
+| `DV near ODE atol; rescale units or lower atol` | The smallest DV is within about 1000×`atol`, so solver error is close to the size of the data. | 🛠 Setup | Rescale the units, or lower `atol`. | NM: TOL/ATOL in `$SUBROUTINES`. MLX: none. |
+| `'<par>' does not affect the objective function` | An estimated parameter is not used anywhere in the likelihood. | 🛠 Setup | Fix it or remove it. Otherwise it is not identifiable. | NM: a zero element in the GRADIENT line at iteration 0. |
+| `the first record of tte() endpoint '<cond>' is an event for some subjects; ...` | A time-to-event subject starts with an event record. | 🛠 Setup | Add a DV=0 start record, or use `tte(origin = TRUE)`. | none |
+| `'<est>' cannot use the analytic 'linCmt()' in a model that also has ODEs (...)` | A mixed `linCmt()`/ODE model is solved fully as ODEs, which is slower. `saem` keeps the analytic solution. | 🛠 Setup | Informational. | none |
+| `mixed 'linCmt()'/ODE model: compartments were renumbered from '...' to '...'` | The compartment numbering changed. | 🛠 Setup | Refer to compartments by name in `cmt`. | none |
+| `linCmt() solved as ODEs: etas need <n> of <m> carry columns` | The etas need more sensitivity carry columns than are available, so `linCmt()` was converted to ODEs. Gradients stay exact. | 🛠 Setup | Informational; the fit is slower. | none |
+| `mu-reference transform (...) for '<theta>' lost since bounded (and performance degraded)` and `to keep mu-referencing remove bounds or use control=list(boundedTransform=FALSE)` | A bound on a mu-referenced theta forced a transform that breaks mu-referencing. | 🛠 Setup | To keep mu-referencing speed, remove the bounds. | MLX: bounds come from the parameter distribution (logit/log), so this issue does not arise. |
+| `'<theta>' fit as log(1+<theta>), mu-referenced` / `bounds of '<theta>' not enforced when mu-referenced` | Notes about the mu5 rewrite. | 🛠 Setup | Informational. | none |
+| `mu-referenced theta '<t>' has boundaries and cannot benefit from the mu-referenced speed gains ...` (also the covariate-coefficient form) | A bounded mu theta is estimated by the outer optimizer. | 🛠 Setup | Remove the bounds for speed. | none |
+| `<reason>; used iovMethod='theta'` | The method's native IOV handling declined this model, so IOV is estimated as thetas. | 🛠 Setup | Informational. | NM: IOV is always coded as extra ETAs. MLX: native occasion support. |
+| `'<model>' has the following user-defined boundaries: <thetas> which are ignored in '<method>'` | The method (saem, nlm, nls, n1qn1, uobyqa, trust, optim without L-BFGS-B, ...) does not support bounds. | 🛠 Setup | Re-parameterize (for example, log) or use a bounded method. | MLX: no theta bounds. |
+| `some etas defaulted to non-mu referenced, possible parsing error: ...` | The parser could not find a mu-reference for an eta. | 🛠 Setup | Rewrite as `tv + eta` / `exp(tv + eta)` for speed and SAEM efficiency. | NM: MU_ referencing for SAEM/IMP. MLX: everything is mu-referenced by design. |
+
+# FOCEi family
+
+This covers `focei`, `foce`, `foi`, `fo`, `laplace`, `agq` and `posthoc`, and
+their variants. Several other methods reuse the same engine (`imp`, `impmap`,
+`npag`, `npb`, and the `vae`/`vi` back ends), so they can show the same
+messages.
+
+## Optimization and termination
+
+| Message (template) | Meaning / trigger | Converged? | What to do | NONMEM / Monolix analogue |
+|---|---|---|---|---|
+| `last objective function was not at minimum, possible problems in optimization` | The lowest OFV seen is not at the final iteration. | ❌ Not converged | Restart from the final estimates, change `outerOpt`, or simplify the model. | NM: `MINIMIZATION TERMINATED` (no exact analogue). |
+| `final objective (<x>) is above the initial estimates' (<y>)` | The fit ended worse than where it started. | ❌ Not converged | Check the initial estimates and the model; restart. | none |
+| `final objective is <d> above the best evaluated; not converged` | The best point evaluated was better than the reported end point. | ❌ Not converged | Refit from the best point. | none |
+| `final estimates replaced by the lowest evaluated point` / `final ETAs of <n> subjects re-solved from the best iterate's` | nlmixr2 replaced the end point with the best point evaluated. | ⚠️ Converged, check | Confirm with a restart. | none |
+| `Hessian reset during optimization; (can control by foceiControl(resetHessianAndEta=.))` | The inner (per-subject eta) Hessian was reset together with the ETAs. | ⚠️ Converged, check | Usually harmless. If it repeats, check the eta estimates and omega. | none (NONMEM's `RESET HESSIAN, TYPE I/II` refers to the outer search). |
+| `initial ETAs were nudged; (can control by foceiControl(etaNudge=., etaNudge2=))` | Inner problems started at eta=0 were stuck at a saddle point, so they were restarted nearby. | ✅ Converged | Informational. | none |
+| `ETAs were reset to zero during optimization; (Can control by foceiControl(resetEtaP=.))` | Some EBEs were reset to 0 because they drifted far. | ⚠️ Converged, check | Check the omega estimates and the eta distributions. | none |
+| `mu-referenced Thetas were reset during optimization; (Can control by foceiControl(resetThetaP=.,...))` | The mean of the etas drifted, so the population thetas were re-centred and the fit restarted. | ⚠️ Converged, check | Usually fine. Check ETABAR. | NM: ETABAR significantly ≠ 0 in the `.lst`. |
+| `thetas were reset during optimization because of a zero gradient` | A zero gradient triggered a theta reset. | ⚠️ Converged, check | Look for parameters that the data does not inform. | NM: a zero element in the GRADIENT line of the iteration trace. |
+| `Theta reset (zero/bad gradient values); Switch to bobyqa` | The gradient-based optimizer gave up, so a derivative-free one was used. | ⚠️ Converged, check | Check identifiability. | none |
+| `Theta reset (ETA drift)` / `Posthoc reset` | Restart notes. | ⚠️ Converged, check | Informational. | none |
+| `reset of '<theta>' skipped: back at its bound` / `theta reset moved one or more parameters back within their bounds` | A reset hit a bound. | ⚠️ Converged, check | Check whether that theta is at a bound. | NM: `PARAMETER ESTIMATE IS NEAR ITS BOUNDARY`. |
+| `'<theta>' has a flat gradient; fixed at its initial value` | The parameter does not change the OFV. | ⚠️ Converged, check | It is not identifiable; fix it or remove it. | NM: a persistent zero in the GRADIENT line. |
+| `zero gradient replaced with small number (<x>)` | Some gradient elements were exactly 0. | ⚠️ Converged, check | Check that parameter's identifiability. | NM: a zero element in the GRADIENT line. |
+| `gradient problems with initial estimate; see $scaleInfo` (also `... and covariance` / `... with covariance`) | The Gill finite-difference step search failed for some parameters. | ⚠️ Converged, check | Look at `fit$scaleInfo`; improve the starting values or the scaling. | none |
+| `tolerances were reduced during Gill Gradient, so it was repeated <n>/<m> times` | The gradient search was retried with tighter tolerances. | ✅ Converged | Informational. | none |
+| `tolerances (atol/rtol) were increased (after <n> bad solves) for some difficult ODE solving during the optimization` (also the *temporarily increased* form) | The ODE was hard to solve, so the tolerances were relaxed. | ⚠️ Converged, check | Consider a stiff solver, rescaling, or `odeSettleCheck=TRUE`. | NM: PRDERR / `NUMERICAL DIFFICULTIES OBTAINING THE SOLUTION`. |
+| `analytic gradient: tolerances increased for some subjects` (also the temporary form) | The same, for the analytic gradient solves. | ⚠️ Converged, check | As above. | none |
+| `analytic outer gradient declined; used finite differences` / `analytic gradient off: external likelihood contribution` / `analytic gradient: pooled solve disabled (...)` | The analytic gradient was not used. | ✅ Converged | Informational (slower). | none |
+| `outer bobyqa search stalled; retrying with a wider rhobeg` | The derivative-free outer optimizer was restarted. | ✅ Converged | Informational. | none |
+| `Outer Hessian unavailable; restarting gradient-only nlminb` / `analytic outer Hessian ... trust uses BFGS` | Outer-optimizer fallbacks. | ✅ Converged | Informational. | none |
+| `outer trust stopped short of a stationary point` | The trust-region outer optimizer did not reach a stationary point. | ❌ Not converged | Refit, or change `outerOpt`. | NM: `MINIMIZATION TERMINATED`. |
+| `mu-referenced regression clamped <...> to the parameter boundaries; see foceiControl(muModelClampRetries=)` | A mu-model regression result was clamped to its bounds. | ⚠️ Converged, check | Check the bounds. | NM: `NEAR ITS BOUNDARY`. |
+| `bad solve during optimization` | A subject's solve at eta=0 failed during a reset; that evaluation's likelihood was NA, but the run continued. | ⚠️ Converged, check (❌ if it persists or the final OFV is affected) | Fix the model, the initial estimates, or the solver settings. | NM: PRDERR, `ERROR IN ... OBJECTIVE FUNCTION ... INFINITE`. |
+| `stopped at the time limit` / `stopped early by user request` | `maxTime` was reached or a stop file was found. Applies to any method. | ❌ Not converged | Refit with more time, or continue from these estimates. | NM: `MAX. NO. OF FUNCTION EVALUATIONS EXCEEDED` (MAXEVAL). |
+
+## EBEs, omega and model setup
+
+| Message (template) | Meaning / trigger | Converged? | What to do | NONMEM / Monolix analogue |
+|---|---|---|---|---|
+| `<n> subjects have non-stationary EBEs; see $ebeStationarity` | Some inner (eta) optimizations did not converge. | ⚠️ Converged, check | Look at `fit$ebeStationarity`; consider raising `maxInnerIterations`. | NM: none (NONMEM does not report per-subject inner convergence). |
+| `<n> EBEs re-solved from their probe; OFV changed by <d>` | Better EBEs were found with a restart. | ⚠️ Converged, check | Informational, unless the OFV change is large. | none |
+| `non-positive definite individual Hessian at solution(ID=<id>); FOCEi objective functions may not be comparable` | Posthoc or frozen run where a subject's Hessian is not PD. | ⚠️ Converged, check | Be careful when comparing OFVs. | none |
+| `some of the predictions do not depend on 'ETA'` | Some ETAs do not affect the predictions. | 🛠 Setup | Check the model code. | NM: zero ETA gradient. MLX: none. |
+| `IDs without observations dropped: <ids>` | Subjects without observations were removed. | 🛠 Setup | Informational. | NM: these subjects are kept, and contribute 0. |
+| `no population parameters to estimate; changing to a EBE estimation` | Everything is fixed, so only the EBEs are estimated. | ✅ Converged | Informational. | NM: `MAXEVAL=0`. |
+| `Passed the initial etas from the last fit` | The EBEs were warm-started. | ✅ Converged | Informational. | NM: `$ETAS` / `FNLETA`. |
+| `omega block zero cov is estimated: ...` / `omega same() sharing dropped to build the inverse` / `omega refused; used a floored diagonal instead` | Omega had to be repaired so it could be inverted. | ⚠️ Converged, check | Simplify the omega structure. | NM: `INITIAL ESTIMATE OF OMEGA IS NOT POSITIVE DEFINITE` (error). |
+| `omega nearly singular; corrected within cholAccept` / `omega not positive definite; tables use its nearest PD matrix` / `singular omega; used a floored diagonal for tables` / `non-finite omega values zeroed for tables` | Omega was repaired for posthoc or for the tables. | ⚠️ Converged, check | Check omega. | none |
+| `omega collapse probe lowered objective by <d>: <etas>` / `omega collapse probe kept the original fit: <etas>` | nlmixr2 tested whether removing a near-zero omega improves the fit. | ⚠️ Converged, check | Consider removing those etas. | NM: OMEGA estimate → 0. MLX: none. |
+| `<reason>: linCmt() carry gradient off for this fit` / `linCmt() ... carry detection failed; standard gradient used` / `<eta> has an approximate gradient (<n> carry columns)` | Notes about linCmt gradient carry columns. | ✅ Converged | Informational. | none |
+| `dosing-parameter (f/alag) event sensitivities not loaded` | Dosing etas with `eventSens="jump"`. | ✅ Converged | Informational. | none |
+| `error calculating tables, returning without table step` (a related console-only warning, `tables step failed, fit has no tables (see $runInfo)`, is raised after `$runInfo` is assembled) | The estimates are available, but there is no residual table. | ⚠️ Converged, check | Read the error, then use `addTable()`. | NM: `$TABLE` failure. |
+
+## imp / impmap, npag / npb, agq
+
+| Message (template) | Method | Meaning | Converged? | Analogue |
+|---|---|---|---|---|
+| `gammaMethod="individual"...` / `gammaMethod="global"...` (long explanation) | impmap | How the importance-sampling scale was chosen. | ✅ Converged | NM: `IMPMAP` options. |
+| `E-step only (nIter=0): fixed parameters, <...>` | imp/impmap | Only the expectation step ran, so OFV and SEs are evaluated at fixed values. | ✅ Converged (no estimation) | NM: `EONLY=1`, `EXPECTATION ONLY PROCESS`. |
+| `omega variance floored at 1e-6: <etas>` | imp, npag | An omega variance collapsed. | ⚠️ Converged, check | NM: OMEGA → 0. |
+| `lnorm/log endpoint has a <=0 prediction; drop 0-prediction obs` | npag/npb | Predictions ≤ 0 on a log scale. | 🛠 Setup | none |
+| `npBurke: interior-point solver hit the iteration cap (<n>) without converging (...)` | npag/npb | The weight optimizer did not converge. | ❌ Not converged | Pmetrics: NPAG cycle-limit warning. |
+| `residual param endpoint unknown; moment warm start skipped` and other *warm start* notes | npag/npb | Initialization notes. | ✅ Converged | none |
+| `large AGQ grid: <n>^<d> = <N> nodes; consider a lower nAGQ` / `large quadrature grid: ...` | agq | The grid is expensive. | ✅ Converged | NM: none (no AGQ). MLX: none. |
+
+# Covariance step
+
+These apply to every method that computes a covariance matrix. Whatever their
+text, they never change the point estimates. They only affect the standard
+errors.
+
+| Message (template) | Meaning / trigger | Converged? | What to do | NONMEM / Monolix analogue |
+|---|---|---|---|---|
+| `R matrix non-positive definite but corrected by R = sqrtm(R%*%R)` | The Hessian (R) was not positive definite, so it was repaired. | 🟡 SEs unreliable | Usually means a saddle point or an unidentifiable parameter. Check the model, or refit. | NM: `R MATRIX ALGORITHMICALLY NON-POSITIVE-SEMIDEFINITE BUT NONSINGULAR`, with `COVARIANCE STEP OMITTED/ABORTED`. MLX: Fisher information not positive definite. |
+| `R matrix non-positive definite but corrected (because of cholAccept)` | Mild repair of R within tolerance. | 🟡 SEs unreliable (mild) | Compare with `$covR` / `$covS`. | NM: `R MATRIX ALGORITHMICALLY NON-POSITIVE-SEMIDEFINITE BUT NONSINGULAR`. |
+| `S matrix non-positive definite but corrected by S = sqrtm(S%*%S)` / `S matrix non-positive definite but corrected (because of cholAccept)` | The cross-product gradient matrix (S) was repaired. | 🟡 SEs unreliable | Compare with `$covR`; often too few subjects for the number of parameters. | NM: `S MATRIX ALGORITHMICALLY SINGULAR`. |
+| `<R or S> matrix seems singular; Using pseudo-inverse` | A pseudo-inverse was used. | 🟡 SEs unreliable | Look for parameters that are fixed or not informed by the data. | NM: `R MATRIX ALGORITHMICALLY SINGULAR`, `MATRIX ALGORITHMICALLY SINGULAR AND ... `. |
+| `sandwich matrix corrected; compare it to $covR or $covS` | The default R⁻¹SR⁻¹ needed a correction. | 🟡 SEs unreliable | Compare the covariance matrices. | NM: default `MATRIX=` (sandwich). |
+| <code>"&lt;request&gt;" not usable (&lt;why&gt;); &lt;installed "x" &#124; no covariance&gt;</code> where `<why>` is e.g. `R not PD: <names> uninformed/negative/unidentified/collinear`, `S not PD: <n> subjects < <p> parameters`, `R failed`, `sandwich doubtful`, `all variances < 1e-7` | The requested covariance type was rejected. nlmixr2 either installed a fallback or no covariance at all. | 🟡 SEs unreliable (or none) | The named parameters are the problem. Fix them or re-parameterize. | NM: `COVARIANCE STEP ABORTED`. MLX: `NaN` in s.e. |
+| `covariance step failed` / `covariance step failed: <why>` / `covariance failed: objective not evaluable at its tolerances` / `FOCEi covariance not computed/installed (<why>)` | No covariance matrix. | 🟡 No SEs | Try another `covMethod`, or fix identifiability. | NM: `COVARIANCE STEP ABORTED`. |
+| `"t1", "t2" near boundary; covariance not calculated` | Estimates near a bound. | 🟡 No SEs | Remove or relax the bounds, or re-parameterize. | NM: `PARAMETER ESTIMATE IS NEAR ITS BOUNDARY` (by default the covariance step is still run). |
+| <code>"&lt;m&gt;" is not positive definite; installed as "&lt;&#124;m&#124;&gt;" (sqrtm)</code> / `"<label>" installed instead of the requested "<what>"` / `"<m>" <reason>; kept "<x>"` | Covariance install fallbacks. | 🟡 SEs unreliable | Note which matrix was used (`fit$covMethod`). | none |
+| `covariance step: inner sensitivities approximated by numeric differences` / `numerical difficulties solving forward sensitivity inner problem...` / `covariance step: atol/rtol increased ...` | The covariance was computed with less exact derivatives. | 🟡 SEs approximate | Usually acceptable. | none |
+| `"<covMethod>" is conditional on the ETAs; setCov() gives the marginal` | The covariance is conditional on the ETAs (`maxInnerIterations=0`). | 🟡 SEs approximate | Use `setCov()` for the marginal covariance. | none |
+| `covariance not in proper form, can access value in $covDebug` | A malformed matrix. | 🟡 No SEs | Look at `$covDebug`. | none |
+| `<n> residual degrees of freedom; covariance step failed` / `"nls" <reason>; covariance step failed` / `R matrix <reason>; corrected as "r+"` or <code>"&#124;r&#124;"</code> | nlm-family covariance. | 🟡 SEs unreliable / none | As above. | none |
+| `no population parameters in the model, no covariance matrix calculated` / `"linFim" failed; ...` / `no "<label>" SE for non-mu-referenced theta(s) ...` | saem covariance (linearized Fisher information). | 🟡 SEs partial / none | Mu-reference the thetas to get SEs. | MLX: the linearization Fisher-information method does not give SEs for some parameters. NM: `$COV` after SAEM. |
+| `mixture proportion near 0/1; its SE is shrunk by the p(1-p) scale` / `mixture proportion SE skipped; not at the score-zero point` | Mixture SEs. | 🟡 SEs unreliable | Check the mixture separation. | NM: `$MIX` probability at its bound. |
+
+# saem
+
+| Message (template) | Meaning / trigger | Converged? | What to do | NONMEM / Monolix analogue |
+|---|---|---|---|---|
+| `parameters plateaued; stopped at iteration <i> of <n>` | Auto-stop detected that the parameters had stabilized. | ✅ Converged | Informational. | MLX: SAEM auto-stop (exploratory phase ended). NM: `STOCHASTIC PORTION WAS COMPLETED` (CTYPE). |
+| `auto burn-in used <n> iterations` | Adaptive burn-in. | ✅ Converged | Informational. | MLX: auto exploratory/smoothing iterations. |
+| `burn-in hit nBurnMax, still trending: <pars>` | Burn-in ended before the parameters stabilized. | ⚠️ Converged, check | Increase `nBurn`/`nBurnMax`; check the traces with `traceplot(fit)`. | NM: CTYPE convergence test not met before NBURN ended. MLX: the exploratory phase reached its maximum number of iterations. |
+| `estimates diverged: <pars>` | Parameters went to ±Inf or NaN. | ❌ Not converged | Fix the initial estimates, the bounds or the model. | NM: `OPTIMIZATION WAS NOT COMPLETED`. |
+| `omega has non-finite values; model may be over-parameterized` / `all omega variances are zero; ...` / `omega variance collapsed to zero: <etas>` | Degenerate random effects. | ⚠️ Converged, check (❌ if non-finite) | Remove the collapsed etas. | NM: OMEGA → 0. MLX: omega → 0 (consider removing the random effect). |
+| `MCMC acceptance low (...); try a smaller rmcmc` / `MCMC acceptance high (...); try a larger rmcmc` | The MCMC kernel is poorly tuned. | ⚠️ Converged, check | Adjust `rmcmc`. | MLX: the acceptance rates shown on the convergence plots. NM: `ISAMPLE` tuning. |
+| `closed form: ...; numerical (newuoa): ...; stochastic: ...` | How each parameter was updated in the M-step. | ✅ Converged | Informational. | NM: MU-referencing (closed form) vs non-MU (slower M-step). |
+| `variance residual estimates transformed from standard deviation` | Residual parameterization note. | ✅ Converged | Informational. | none |
+| `one or more estimated mixture probabilities collapsed toward 0/1 or required rescaling; ...` | Mixture is not identifiable. | ⚠️ Converged, check | Reconsider the mixture. | NM: `$MIX` P → 0/1. |
+| `conditional mode failed for <n> subjects; kept SAEM eta` | The EBE refinement failed for some subjects. | ⚠️ Converged, check | Informational. | MLX: conditional mode estimation. |
+| `<what> not PD; used its nearest PD matrix` / `<what> repair changed its variances` | Omega repair inside SAEM. | ⚠️ Converged, check | Simplify the omega. | none |
+| `etas not matched to the SAEM Omega columns; Omega rows left out` | Internal mismatch. | ⚠️ Converged, check | Report it as an issue. | none |
+| `fit degraded, no tables: <error>` | The table step failed. | ⚠️ Converged, check | Use `addTable()`. | none |
+| `-2LL grid too large; used nnodesGq=<n>` | The likelihood quadrature grid was reduced. | ✅ Converged | Informational. Note that the OFV is approximate. | MLX: Gaussian-quadrature vs importance-sampling log-likelihood. |
+| `modeled residual error for '<cond>'; fit as dnorm() likelihood` / `residual error depends on an eta; MCMC nu raised to <nu>` / `temporary eta for eta-less likelihood theta(s): ...` | saem pre-processing notes. | ✅ Converged | Informational. | none |
+| `random draws exceed the seed range; some seeds repeat` | Very long runs. | ✅ Converged | Informational. | none |
+
+# nlme
+
+nlmixr2 passes the `nlme` package's own warnings through as they are. Warnings
+that mention `PNLS` are also copied into `$message`, with
+*(carefully review results)* added.
+
+By default, `nlmeControl(returnObject = FALSE)`, so nlme turns the iteration
+limit and PNLS failures into **errors**: the fit fails and there is no
+`$runInfo`. The rows below appear only with `returnObject = TRUE`, which
+returns the last iterate.
+
+| Message (template) | Meaning | Converged? | NONMEM / Monolix analogue |
+|---|---|---|---|
+| `maximum number of iterations (maxIter = <n>) reached without convergence` | nlme hit `maxIter`. | ❌ Not converged | NM: `MAX. NO. OF FUNCTION EVALUATIONS EXCEEDED`. |
+| `... PNLS step ...` (for example *step halving factor reduced below minimum in PNLS step*) | The penalized nonlinear least squares step failed. | ❌ Not converged | NM: `MINIMIZATION TERMINATED ... DUE TO ROUNDING ERRORS`. |
+| `Iteration <i>, LME step: nlminb() did not converge (code = <c>).` | The LME step's optimizer did not converge. | ⚠️ / ❌ | NM: none. |
+
+# nlm-family optimizers
+
+This covers `nlm`, `optim`, `nlminb`, `bobyqa`, `lbfgsb3c`, `n1qn1`, `newuoa`,
+`uobyqa`, `nls` and `trust`. These are population-only (no random effects)
+optimizers. Every warning from the underlying optimizer is passed through to
+`$runInfo`.
+
+| Message (template) | Meaning | Converged? | What to do |
+|---|---|---|---|
+| `final objective (<x>) is above the initial estimates' (<y>)` | Ended worse than the start. | ❌ Not converged | Check the initial estimates. |
+| `exited without a verified stationary point; try larger rmax/iterlim` | trust did not confirm an optimum. | ❌ Not converged | Increase `rmax`/`iterlim`. |
+| `NaN symbolic gradients were resolved with finite differences` | Gradient fallback. | ✅ Converged | Informational. |
+| `solved items that were NaN/NA were replaced with 0.0` | Some predictions could not be solved. | ⚠️ Converged, check | Check the solving. |
+| `tolerances (atol/rtol) were increased ...` | Same as in FOCEi. | ⚠️ Converged, check | As in FOCEi. |
+| `some of the predictions do not depend on 'THETA'` | A model-structure note. | 🛠 Setup | Check the model. |
+| `matExp() with indLin() forcing: sensitivities use the ODE form` | Informational. | ✅ Converged | none |
+| Optimizer-native warnings (for example from `nlminb`, `lbfgsb3c` or `minqa`) | Passed through. | Depends; read the text | Compare with `fit$message` (the optimizer's convergence code). |
+
+The closest NONMEM analogue is a population-only model (`$EST` with no
+`$OMEGA`). Monolix has no equivalent.
+
+# vae, vi (emvi) and mixture models
+
+| Message (template) | Method | Meaning | Converged? |
+|---|---|---|---|
+| `ELBO converged at iteration <i> of <n> (emviControl(tol=))` | vi | The ELBO convergence criterion was met. | ✅ Converged |
+| `step-size search hit the top of etaCandidates; consider widening` (also `bottom`) | vi | The step-size search hit an edge of its range. | ⚠️ Converged, check |
+| `time-varying covariate(s) were excluded from automatic covariate search: ...` / `covariate(s) with missing values were excluded ...` / `level(s) below catCutoff lumped with reference: ...` / `non-positive covariate(s), log shapes skipped: ...` / `hockey skipped, <5% of subjects one side of the knot: ...` | vae | Covariate-search exclusions. | 🛠 Setup |
+| `covariate search used L0Learn, not the exact search` / `encoder: small parallel deviation; ...` / `pinCovariates=FALSE: ...` / `covariate selection pinned to model-specified covariates` / `fixCov=TRUE ...` | vae | Search-mode notes. | ✅ Converged |
+| `correlated etas found; declare an omega block to refine jointly` | vae | The etas look correlated. | ⚠️ Converged, check |
+| `mStepObjective="elbo": used nonMuTheta="regress"` / `analytic gradient out of scope; used nonMuTheta="regress"` | vae | Fallback notes. | ✅ Converged |
+| `mixture class <k> has no subjects (max posterior < <p>); try new starts` | mixtures | A mixture class is empty. | ❌ Not converged (not identifiable) |
+| `mixture classes <i> and <j> are indistinguishable at the estimates` | mixtures | Two classes have merged. | ⚠️ Converged, check |
+| `<n> subject(s) had zero/underflowed mixture likelihood in all components; falling back to prior probabilities ...` | mixtures | Numerical underflow. | ⚠️ Converged, check |
+
+For mixtures, NONMEM's analogue is `$MIX` with P → 0/1 or a subpopulation that
+no subject is assigned to. Monolix's analogue is a mixture class with no
+subjects (in its mixture-of-distributions or categorical latent covariate
+features).
+
+# Post-fit checks (all methods)
+
+These run after **every** estimation, including NONMEM and Monolix fits run
+through babelmixr2. Each threshold can be set through the method's control.
+
+| Message (template) | Meaning / trigger | Converged? | What to do | NONMEM / Monolix analogue |
+|---|---|---|---|---|
+| `high eta shrinkage (>=30%): eta.ka, eta.cl, +N more` | SD shrinkage ≥ `shrinkEtaWarn` (default 30%). | ⚠️ Converged, check | EBE-based diagnostics for those etas are unreliable. | NM: `ETASHRINKSD(%)` in the `.lst`. MLX: η-shrinkage table in the results. |
+| `estimate at its bound: "t1", ...` | A theta is within `thetaBoundWarn` of its bound. | ⚠️ Converged, check | Re-parameterize, or relax the bound. | NM: `PARAMETER ESTIMATE IS NEAR ITS BOUNDARY`. |
+| `omega collapsed (<<limit> x initial): <etas>` / `omega at lower bound (initial/<v>): <etas>` | Omega shrank below `omegaCollapseWarn` (default 0.001) times its initial value. | ⚠️ Converged, check | Consider removing those etas. | NM: OMEGA → 0 (often with `NEAR ITS BOUNDARY`). MLX: omega → 0. |
+| `highly correlated estimates: a/b (0.97), ...` | &#124;r&#124; ≥ `corWarn` (default 0.95) in the covariance. | ⚠️ Converged, check | Possible over-parameterization. | NM: correlation matrix of estimates. MLX: correlation matrix of the estimates. |
+| `covariance condition number is large (<c> > <limit>)` | Condition number > `condWarn` (default 1000). | ⚠️ Converged, check | The model may be ill-conditioned. | NM: `PRINT=E` eigenvalues (condition number > 1000 rule of thumb). MLX: correlation and min/max eigenvalue ratio in the Fisher information output. |
+| `SEs at a non-stationary estimate (decrement <d>); polish with focei` | The Newton decrement shows the reported point is not exactly at the optimum. | ⚠️ Converged, check (🟡 SEs) | Polish the fit with `focei`. | NM: `MINIMIZATION SUCCESSFUL` with large gradients (no explicit message). |
+| `IWRES positively/negatively autocorrelated within subjects: Durbin-Watson <x>` | DW < 1.5 or > 2.5. | ⚠️ Converged, check | Model misspecification or an autocorrelated error. | none |
+| `OFV moves <x> at 10x tighter ODE tolerance` / `OFV not finite at 10x tighter ODE tolerance` | With `odeSettleCheck=TRUE`, the OFV is sensitive to the ODE tolerance. | ⚠️ Converged, check (❌ if not finite) | Tighten `atol`/`rtol` and refit. | NM: changing `TOL` changes the OFV. |
+| `could not evaluate the likelihood penalty at the estimates` / `population likelihood penalty added to objective after fit` / `likelihood penalty excluded from objective (see $likPenalty)` | Likelihood-penalty notes. | ⚠️ / ✅ | See `$likPenalty`. | NM: `$PRIOR`. MLX: priors. |
+| `BIC could not link thetas to etas; they use log(nobs)` | BIC note. | ✅ Converged | Informational. | MLX: BICc. |
+| `IWRES shrinkage is strongly negative; check the residual model` | Negative ε-shrinkage. | ⚠️ Converged, check | Check the residual error model. | NM: `EPSSHRINK`. MLX: none. |
+
+# Tables, residuals and rxode2 solving
+
+| Message (template) | Meaning | Converged? | NONMEM / Monolix analogue |
+|---|---|---|---|
+| `some ID(s) could not solve the ODEs correctly; These values are replaced with 'NA'` | Some subjects failed to solve. | ❌ Not converged (if during estimation) / ⚠️ (if only in tables) | NM: PRDERR, `NUMERICAL DIFFICULTIES OBTAINING THE SOLUTION`. |
+| `some ID(s) did not converge the inductive linearization; ...` | The inductive linearization solver failed. | ❌ Not converged | NM: as above. |
+| `steady state did not converge within 'maxSS' doses ...` | Steady state was not reached. | ⚠️ Converged, check | NM: steady-state convergence errors (controlled by `SSTOL`/`SSATOL`). |
+| `dose to compartment <n> ignored (not in system; 'id=<id>')` | A dose went to an unknown compartment. | 🛠 Setup | NM: `CMT` out of range (data error). |
+| `exited from at least one while after <n> iterations, ...` | A `while()` loop in the model hit its iteration cap. | ⚠️ Converged, check | none |
+| `'addl' is ignored with observations` / `'ss' is ignored with 'EVID=2'` / `missing 'TIME' values do not make sense (ignored)` / `while censoring is included in dataset, no observations are censored` / `'dv' and 'limit' swapped since 'limit' > 'dv'` / incorrectly sorted evid=3/4 data | Data-translation notes. | 🛠 Setup | NM: NM-TRAN data warnings (`(DATA WARNING ...)`). |
+| <code>npde decorrelation used &lt;Cholesky pseudo-inverse &#124; Eigen-values &#124; ...&gt; for &lt;p&gt;%, id: &lt;ids&gt;</code> / `npde decorrelation failed (return normalized prediction discrepancies)` | NPDE fallbacks. | ✅ Converged | none |
+| `some duplicate columns were dropped` / `change model defined '<a>' to '<b>' in table (conflicts with reserved names)` / `censoring method requires npde, adding npde` / `'keep' contains <...> which are output when needed, ignoring these items` | Table assembly notes. | ✅ Converged | none |
+| `mixture not passed to table; mixest/mixnum read 0` | Mixture table note. | ✅ Converged | none |
+| `the confidence interval of '<n>' was dropped: its back-transform could not be reproduced` / `unknown function '<f>' for manual backtransform, ...` | Parameter-table notes. | ✅ Converged | none |
+| `IOV variable '<d>' is not present in the shrinkage results ...` / `IOV variable '<d>' has the same number of levels as the random effect ...` | IOV shrinkage notes. | 🛠 Setup | none |
+
+# External engines (babelmixr2)
+
+With `est = "nonmem"` or `est = "monolix"`, the run goes through the same
+collector. So `$runInfo` holds:
+
+- the babelmixr2 warnings listed below;
+- every post-fit check listed above.
+
+The engine's **own** status text goes into **`fit$message`**.
+
+## `est = "nonmem"`: `$runInfo`
+
+| Message (template) | Meaning | Converged? |
+|---|---|---|
+| `NONMEM terminated due to rounding errors, but reading into nlmixr2/rxode2 anyway` | Minimization ended with rounding errors, and `nonmemControl(readRounding=TRUE)` is set. | ❌ Not converged (estimates are often usable as a start) |
+| `NONMEM unsuccessful, but reading into nlmixr2/rxode2 anyway` | Minimization was not successful, and `readBadOpt=TRUE` is set. | ❌ Not converged |
+| `NONMEM exited with status <s> after estimation; its output (like the tables) may be incomplete` | Non-zero exit status after estimation. | ⚠️ Converged, check |
+| `since NONMEM did not output between subject variability, assuming all ETA(#) are zero` | No ETA table. | ⚠️ Converged, check |
+| `without predictions output, absolute/relative difference between nlmixr2 and NONMEM predictions cannot be calculated` | No sdtab, so the translation could not be validated. | ⚠️ Converged, check |
+| `with $ABBR PROTECT, NONMEM writes '<base>^<expo>' as PEXP(E*PLOG(B)) which is wrong for a base <= 0; consider nonmemControl(protect=FALSE)` | A translation caveat. | 🛠 Setup |
+
+If NONMEM fails and neither `read*` option allows reading the results, the call
+stops with an **error** ("nonmem minimization not successful"), so no fit is
+returned.
+
+## `est = "nonmem"`: NONMEM's own messages (in `$message`)
+
+`$message` holds the NM-TRAN messages, NONMEM's termination block exactly as
+NONMEM wrote it, the nlmixr2-vs-NONMEM prediction comparison, and the model
+path.
+
+| NONMEM text (in `$message`) | Converged? | Closest nlmixr2 message |
+|---|---|---|
+| `0MINIMIZATION SUCCESSFUL` | ✅ Converged | (no message; normal end) |
+| `0MINIMIZATION TERMINATED DUE TO ROUNDING ERRORS (ERROR=134)` | ❌ Not converged (often a near-optimum) | `last objective function was not at minimum...` |
+| `0MINIMIZATION TERMINATED DUE TO MAX. NO. OF FUNCTION EVALUATIONS EXCEEDED` | ❌ Not converged | `stopped at the time limit` / optimizer iteration-limit warnings |
+| `0MINIMIZATION TERMINATED DUE TO PROXIMITY OF LAST ITERATION EST. TO A VALUE AT WHICH THE OBJ. FUNC. IS INFINITE` | ❌ Not converged | `bad solve during optimization` |
+| `PARAMETER ESTIMATE IS NEAR ITS BOUNDARY` | ⚠️ Converged, check | `estimate at its bound: ...` / `omega at lower bound ...` |
+| A zero element in the GRADIENT line of the iteration trace | ⚠️ Converged, check | `thetas were reset ... zero gradient` / `'<theta>' has a flat gradient` |
+| `NUMERICAL DIFFICULTIES OBTAINING THE SOLUTION` (with a PRDERR file) | ⚠️ Converged, check | `tolerances (atol/rtol) were increased...` / `some ID(s) could not solve the ODEs correctly` |
+| `R MATRIX ALGORITHMICALLY SINGULAR` / `... NON-POSITIVE-SEMIDEFINITE` | 🟡 SEs unreliable | `R matrix non-positive definite but corrected...` / `R matrix seems singular; Using pseudo-inverse` |
+| `S MATRIX ALGORITHMICALLY SINGULAR` | 🟡 SEs unreliable | `S matrix ... corrected` / `S not PD: ...` |
+| `COVARIANCE STEP ABORTED` / `COVARIANCE STEP OMITTED` | 🟡 No SEs | `covariance step failed` / `"<request>" not usable ...` |
+| `ETABAR` p-values < 0.05 | ⚠️ Converged, check | `mu-referenced Thetas were reset during optimization` |
+| `OPTIMIZATION WAS COMPLETED` / `STOCHASTIC PORTION WAS COMPLETED` (SAEM/IMP) | ✅ Converged | `parameters plateaued; ...` |
+| `STOCHASTIC PORTION WAS NOT TESTED FOR CONVERGENCE` (normal with `CTYPE=0`) | ✅ Converged (not tested) | (no message) |
+| `OPTIMIZATION WAS NOT COMPLETED` | ⚠️ / ❌ | `burn-in hit nBurnMax, still trending ...` / `estimates diverged ...` |
+| `there are solving errors during optimization (see '$prderr')` (added by babelmixr2) | ⚠️ Converged, check | `some ID(s) could not solve the ODEs correctly` |
+| `IPRED relative difference compared to Nonmem IPRED: <med>%; <ci>% percentile: (<lo>%,<hi>%); rtol=<x>` (and the PRED and absolute-difference forms) | ✅ if small | A check of the translation: large differences mean the nlmixr2 and NONMEM models do not match. |
+
+babelmixr2 counts NONMEM as **successful** when the termination text matches
+`MINIMIZATION SUCCESSFUL` or `OPTIMIZATION WAS (NOT TESTED FOR CONVERGENCE|COMPLETED)`.
+It checks for `DUE TO ROUNDING ERRORS` separately, to decide whether to read the
+results. It does not check the other conditions (R/S matrix, boundary, ETABAR),
+which you only see in `$message`.
+
+## `est = "monolix"`
+
+| Message (template) | Where | Meaning | Converged? |
+|---|---|---|---|
+| `there are NaNs in the covariance in monolix, not included in nlmixr2 fit; check model results` | `$runInfo` | The Monolix standard errors (SA or linearization) contain NaN. | 🟡 No SEs (MLX: Fisher information matrix not invertible) |
+| ``monolix changes infusion times for `tinf` with bioavailability differently than `nlmixr2`...`` | `$runInfo` | Fixed-duration infusions in the data. | 🛠 Setup |
+| any `lixoftConnectors` warning | `$runInfo` | Passed through from Monolix's R API. | Depends; read the text |
+| `IPRED relative difference compared to Monolix IPRED: ...` (and the PRED and absolute forms) | `$message` | Translation check. | ✅ if small |
+| `monolix model: '<file>'` | `$message` | Path to the generated model. | ✅ |
+
+babelmixr2 does not parse Monolix's convergence diagnostics. Check the SAEM
+convergence plots and the auto-stop status in the Monolix GUI or project
+output. `fit$covMethod` (`MonolixSA`, `MonolixLin`; `*` means the covariance was
+converted to the nlmixr2 parameterization) shows where the SEs came from.
+
+## Other babelmixr2 methods
+
+- **`est = "pknca"`** returns a PKNCA estimate object, not a fit, so it has no
+  `$runInfo`. Its warnings (for example
+  `cannot transform the estimate for <nm> to <ini>, leaving it unchanged`) are
+  printed normally.
+- **`est = "nlmer"`** passes lme4 warnings through to `$runInfo`. Warnings that
+  match *fail* or *did not converge* are also copied into `$message`, with
+  *(carefully review results)* added. lme4's
+  `Model failed to converge with max|grad| ...` means ❌/⚠️, depending on the
+  size of the gradient.
+- **`est = "saemix"`** passes saemix warnings through to `$runInfo`.
+- **`est = "pseudoOptim"` / `"fmeMcmc"`**: optimizer warnings currently do not
+  reach `$runInfo`.
+
+# Quick cross-walk
+
+| Situation | nlmixr2 (`$runInfo`) | NONMEM | Monolix | Converged? |
+|---|---|---|---|---|
+| Normal convergence | (no message) | `MINIMIZATION SUCCESSFUL` | SAEM auto-stop reached | ✅ |
+| Optimizer stopped short | `last objective function was not at minimum` / `... not converged` | `MINIMIZATION TERMINATED ... ROUNDING ERRORS` | exploratory phase hit its maximum iterations without stabilizing | ❌ |
+| Iteration or time budget used up | `stopped at the time limit` / optimizer limit warnings | `MAX. NO. OF FUNCTION EVALUATIONS EXCEEDED` | max. iterations reached | ❌ |
+| Parameter at a bound | `estimate at its bound` / `omega at lower bound` | `PARAMETER ESTIMATE IS NEAR ITS BOUNDARY` | (bounds come from the parameter distributions) | ⚠️ |
+| Non-identifiable parameter | `'<p>' does not affect the objective function` / `flat gradient` / `zero gradient replaced` | zero element in the GRADIENT line | large RSE or NaN s.e. | ⚠️ |
+| Hessian not PD | `R matrix non-positive definite but corrected` | `R MATRIX ... NON-POSITIVE-SEMIDEFINITE` | Fisher information not positive definite | 🟡 |
+| No covariance | `covariance step failed` / `"<x>" not usable` | `COVARIANCE STEP ABORTED` | s.e. = NaN | 🟡 |
+| Ill-conditioned | `covariance condition number is large` / `highly correlated estimates` | `PRINT=E` eigenvalue ratio > 1000 | high correlations in the estimate correlation matrix | ⚠️ |
+| High shrinkage | `high eta shrinkage (>=30%)` | `ETASHRINKSD` | η-shrinkage | ⚠️ |
+| Solver trouble | `tolerances (atol/rtol) were increased` / `some ID(s) could not solve the ODEs` | `NUMERICAL DIFFICULTIES` / PRDERR | ODE solver warnings | ⚠️/❌ |
+| Mean eta not zero | `mu-referenced Thetas were reset` | `ETABAR` p < 0.05 | (not reported) | ⚠️ |
+| Random effect collapsed | `omega collapsed` / `omega variance collapsed to zero` | OMEGA → 0, `NEAR ITS BOUNDARY` | ω → 0 | ⚠️ |
