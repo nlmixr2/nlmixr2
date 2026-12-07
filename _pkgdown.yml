@@ -33,6 +33,10 @@ navbar:
           href: articles/censoring.html
         - text: "Understanding runInfo messages"
           href: articles/runInfo-messages.html
+        - text: "Mixture models (latent subpopulations)"
+          href: articles/mixture-models.html
+        - text: "Separate phase 1 and phase 3 residual error"
+          href: articles/phase-residual-error.html
         - text: "Simulations with individually-titrated dosing"
           href: articles/simulate-titrated-dosing.html
         - text: "--------------------------"
@@ -67,6 +71,8 @@ navbar:
         - text: "--------------------------"
         - text: "Estimation: conditional/quadrature ladder (fo...agq)"
           href: articles/linearized-quadrature-ladder.html
+        - text: "Priors in FOCEi: general, nwpri and tnpri"
+          href: articles/priors-focei.html
         - text: "Estimation: SAEM"
           href: articles/saem.html
         - text: "Estimation: NLM-family optimizers (population-only)"
