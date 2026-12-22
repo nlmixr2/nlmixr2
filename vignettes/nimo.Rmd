@@ -36,6 +36,13 @@ nimotuzumab is illustrated (Rodríguez-Vera et al. 2015).
 
 # nlmixr model
 
+The model has two routes of elimination: a linear clearance (`cl`) and the
+target-mediated elimination of the drug-target complex (`kint`).  These data do
+not support estimating both.  When `tcl` is estimated, with or without a
+between-subject effect, it drifts toward a clearance of zero.  The linear
+clearance is therefore fixed to its initial value, without a between-subject
+effect.
+
 ```{r}
 
 library(nlmixr2)
@@ -47,7 +54,8 @@ nimo <- function() {
   ini({
     ## Note that the UI can take expressions
     ## Also note that these initial estimates should be provided on the log-scale
-    tcl <- log(0.001)
+    ## Fixed: these data do not inform the linear clearance (see above)
+    tcl <- fix(log(0.001))
     tv1 <- log(1.45)
     tQ <- log(0.004)
     tv2 <- log(44)
@@ -56,14 +64,13 @@ nimo <- function() {
     tksyn <- log(1)
     tkdeg <- log(7)
     ## Initial estimates should be high for SAEM ETAs
-    eta.cl  ~ 2
     eta.v1  ~ 2
     eta.kss ~ 2
     ##  Also true for additive error (also ignored in SAEM)
     add.err <- 10
   })
   model({
-    cl <- exp(tcl + eta.cl)
+    cl <- exp(tcl)
     v1 <- exp(tv1 + eta.v1)
     Q  <- exp(tQ)
     v2 <- exp(tv2)
